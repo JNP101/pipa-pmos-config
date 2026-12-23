@@ -8,6 +8,8 @@ TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 echo "==> Installing system hardware & systemd configs (requires sudo)"
 sudo install -Dm644 "$REPO_DIR/etc/modprobe.d/blacklist-bq25980.conf" /etc/modprobe.d/blacklist-bq25980.conf
 sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/71-pipa-input-seat.rules" /etc/udev/rules.d/71-pipa-input-seat.rules
+sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/72-pipa-backlight.rules" /etc/udev/rules.d/72-pipa-backlight.rules
+sudo install -Dm755 "$REPO_DIR/usr/lib/systemd/system-sleep/99-velocity-wake" /usr/lib/systemd/system-sleep/99-velocity-wake
 sudo install -Dm644 "$REPO_DIR/etc/systemd/logind.conf.d/10-pipa-powerkey.conf" /etc/systemd/logind.conf.d/10-pipa-powerkey.conf
 sudo install -Dm644 "$REPO_DIR/etc/greetd/config.toml" /etc/greetd/config.toml
 
