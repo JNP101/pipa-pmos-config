@@ -1,0 +1,15 @@
+#!/bin/sh
+PROTON_BIN="$HOME/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools/proton/Proton-CachyOS-latest/files/bin-arm64"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DISPLAY="${DISPLAY:-:0}"
+if [ -z "$XAUTHORITY" ]; then
+    for x in "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* "$XDG_RUNTIME_DIR"/xauth_*; do
+        [ -r "$x" ] && export XAUTHORITY="$x" && break
+    done
+fi
+exec distrobox enter fex-ubuntu -- env \
+    DISPLAY="$DISPLAY" \
+    XAUTHORITY="$XAUTHORITY" \
+    PATH="$PROTON_BIN:/usr/local/bin:/usr/bin:/bin" \
+    WINEPREFIX="${WINEPREFIX:-$HOME/Games/Heroic/Prefixes/default}" \
+    wine "$@"

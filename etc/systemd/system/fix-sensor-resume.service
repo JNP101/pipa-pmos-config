@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover SLPI, iio-sensor-proxy, and KWin auto-rotate in background after suspend
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sleep 1
+ExecStart=/usr/local/sbin/fix-sensor-recover.sh
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

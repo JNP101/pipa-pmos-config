@@ -1,0 +1,11 @@
+[Unit]
+Description=Tune Xiaomi Pad 6 GPU polling and schedutil responsiveness
+After=tuned.service multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tune-pipa-perf.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

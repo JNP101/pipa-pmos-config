@@ -1,0 +1,12 @@
+[Unit]
+Description=Limit battery charging to 80% on Xiaomi Pad 6
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/battery-charge-limit.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

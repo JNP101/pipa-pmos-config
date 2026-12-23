@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover SLPI, iio-sensor-proxy, and KWin auto-rotate in background after boot
+After=graphical.target hexagonrpcd-sdsp.service tqftpserv.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/fix-sensor-recover.sh
+
+[Install]
+WantedBy=graphical.target
