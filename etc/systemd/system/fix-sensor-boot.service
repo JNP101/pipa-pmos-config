@@ -1,5 +1,5 @@
 [Unit]
-Description=Recover SLPI, iio-sensor-proxy, and KWin auto-rotate in background after boot
+Description=Recover Qualcomm SLPI and iio-sensor-proxy in background after boot
 After=graphical.target hexagonrpcd-sdsp.service tqftpserv.service
 
 [Service]

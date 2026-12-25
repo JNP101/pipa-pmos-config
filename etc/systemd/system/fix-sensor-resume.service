@@ -1,5 +1,5 @@
 [Unit]
-Description=Recover SLPI, iio-sensor-proxy, and KWin auto-rotate in background after suspend
+Description=Recover Qualcomm SLPI and iio-sensor-proxy in background after suspend
 After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 
 [Service]

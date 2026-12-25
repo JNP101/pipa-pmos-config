@@ -1,5 +1,5 @@
 #!/bin/sh
-# Fast, non-blocking recovery for Qualcomm SLPI, iio-sensor-proxy, and KWin auto-rotate.
+# Fast, non-blocking recovery for Qualcomm SLPI and iio-sensor-proxy.
 
 check_accel() {
     has=$(gdbus call --system --dest net.hadess.SensorProxy \
@@ -35,9 +35,3 @@ if ! check_accel; then
 fi
 
 systemctl restart iio-sensor-proxy
-sleep 2
-
-if [ -S /run/user/10000/bus ]; then
-    runuser -u laxzo -- env XDG_RUNTIME_DIR=/run/user/10000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/10000/bus \
-        systemctl --user start fix-kwin-autorotate.service 2>/dev/null || true
-fi

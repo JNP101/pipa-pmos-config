@@ -1,6 +1,6 @@
 #!/bin/sh
 if [ "$1" = "post" ]; then
     for ctl in /run/user/*/velocity-compositor-*.ctl; do
-        [ -p "$ctl" ] && printf 'wake\n' > "$ctl" &
+        [ -p "$ctl" ] && timeout 2 sh -c 'printf "wake\n" > "$1"' _ "$ctl" 2>/dev/null &
     done
 fi

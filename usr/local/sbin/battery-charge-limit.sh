@@ -11,6 +11,8 @@ while true; do
         en=$(cat "$CHG_EN" 2>/dev/null)
         online=$(cat "$CHG_ON" 2>/dev/null)
 
+        case "$cap" in ''|*[!0-9]*) cap="" ;; esac
+
         if [ "$online" = "0" ]; then
             [ "$en" != "1" ] && echo 1 > "$CHG_EN"
         elif [ -n "$cap" ]; then
