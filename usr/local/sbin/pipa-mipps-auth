@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Xiaomi 0x2717 UVDM MiPPS authenticator for mainline Linux TCPM (Xiaomi Pad 6 / pipa)."""
+
+import argparse
+import glob
+import hashlib
+import hmac
+import os
+import random
+import secrets
+import sys
+import time
+
+XIAOMI_SVID = 0x2717
+
+SEEDS = [
+    "d6e9770506c7f5f4df7a40008c7467b8",
+    "09604eb9ad37e17bd6b2a4f2a3515984",
+    "f6295ce3bde8678c9ffeab616098aba0",
+    "ae0c8ee9b05ba233799badcb9fa22b41",
+    "56b7470c9d6f22ca003e40326fa77eb5",
+    "6019b457cd77fd5fedffdc3d0ed06106",
+    "09e47c32760fb2facfc5843df0716465",
+    "a601934c1403bfd955ebd77f509ba17f",
+    "3e02b44e19dc24f438e62f026ade4aa7",
+    "343d6b41b900beb4c8bf0e8fa7df8c13",
+]
+
+KEYS = [
+    "5c4d4179da1501ed11747492e26083d96b8fbc73c82e7bdf5d3255c2a036a1dc",
+    "4554ea907fc3250d2078bd6277d6cf0cb823e62258d087378af29c466b101026",
+    "83d30625cb0f7ce6d49649ff4cfcf9cebe62469b57e31ba62d01de2810ff621a",
+    "a1447305166b4a786df5ddd707a8360a7328ced7038487607fa21128a15d1864",
+    "e4fb00afd15186af1a44502005d3d1b0b1e9d1a636a51c26349422e7dbadc273",
+    "46b8cae9a46a3254ee551282cf07b7bb6b2ef12bf615463c239bb63b984e42a9",
+    "eaf45b6ff3ccce769e82bd0b007b69c406a66b98f427a2bbe455d1ffcb1ecdcc",
+    "e787db568b7d704d29cc50a2bb1e971f6f1fd7fe9604deb4d4a1a7a72c63ff42",
+    "b5f704a75d0db54a0b5e731779949b321105adc9d5c0858c50efc9bf92892cf4",
+    "df47cc3249833bdefeb4a04a257489fc7500d827b2b66b2689bded7ffe49465e",
+]
+
+
+def find_tcpm_psy() -> str:
+    paths = sorted(glob.glob("/sys/class/power_supply/tcpm-source-psy-*"))
+    for p in paths:
+        if os.path.isdir(os.path.join(p, "xiaomi_pd")):
+            return p
+    raise FileNotFoundError("No tcpm-source-psy-* with xiaomi_pd sysfs group found")
+
+
+def find_typec_port() -> str | None:
+    for p in sorted(glob.glob("/sys/class/typec/port*")):
+        if os.path.exists(os.path.join(p, "data_role")):
+            return p
+    return None
+
+
+def read_text(path: str) -> str:
+    with open(path, "r", encoding="ascii", errors="ignore") as f:
+        return f.read().strip()
+
+
+def write_text(path: str, val: str) -> None:
+    with open(path, "w", encoding="ascii") as f:
+        f.write(val)
+        if not val.endswith("\n"):
+            f.write("\n")
+
+
+def read_xiaomi_info(tcpm_dir: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in read_text(os.path.join(tcpm_dir, "xiaomi_pd", "info")).splitlines():
+        k, _, v = line.partition("=")
+        out[k.strip()] = v.strip()
+    return out
+
+
+def parse_hex_list(s: str) -> list[int]:
+    if not s:
+        return []
+    return [int(tok, 16) for tok in s.split()]
+
+
+def decode_pdo(pdo: int) -> str:
+    ptype = (pdo >> 30) & 0x3
+    if ptype == 0:
+        mv = ((pdo >> 10) & 0x3FF) * 50
+        ma = (pdo & 0x3FF) * 10
+        return f"FIXED {mv}mV/{ma}mA (0x{pdo:08x})"
+    if ptype == 3:
+        apdo_type = (pdo >> 28) & 0x3
+        if apdo_type == 0:
+            min_mv = ((pdo >> 8) & 0xFF) * 100
+            max_mv = ((pdo >> 17) & 0xFF) * 100
+            max_ma = (pdo & 0x7F) * 50
+            return f"PPS {min_mv}-{max_mv}mV/{max_ma}mA (0x{pdo:08x})"
+        return f"APDO(type={apdo_type}) 0x{pdo:08x}"
+    return f"PDO(type={ptype}) 0x{pdo:08x}"
+
+
+def has_pps_cap(caps: list[int]) -> bool:
+    for pdo in caps:
+        if ((pdo >> 30) & 0x3) == 3 and ((pdo >> 28) & 0x3) == 0:
+            return True
+    return False
+
+
+def ensure_host_role(port_dir: str, timeout: float = 2.0) -> bool:
+    role_path = os.path.join(port_dir, "data_role")
+    role = read_text(role_path)
+    if "[host]" in role.split():
+        print(f"data_role already host: {role}")
+        return True
+    print(f"requesting data_role=host (current={role})...")
+    try:
+        write_text(role_path, "host")
+    except OSError as e:
+        print(f"warning: failed to request data_role=host: {e}", file=sys.stderr)
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        role = read_text(role_path)
+        if "[host]" in role.split():
+            print(f"data_role switched to host: {role}")
+            return True
+        time.sleep(0.05)
+    print(f"warning: timed out waiting for host role (last={role})", file=sys.stderr)
+    return False
+
+
+def read_partner_product_candidates(port_dir: str) -> list[str]:
+    ident_dir = os.path.join(port_dir + "-partner", "identity")
+    candidates: list[str] = []
+    prod_path = os.path.join(ident_dir, "product")
+    if os.path.exists(prod_path):
+        raw = int(read_text(prod_path), 16)
+        # policy_engine.c: pd->adapter_id = vdos[i] & 0xFFFF; formatted %08x
+        lo16 = f"{raw & 0xFFFF:08x}"
+        hi16 = f"{(raw >> 16) & 0xFFFF:08x}"
+        full = f"{raw:08x}"
+        for c in (lo16, hi16, full):
+            if c not in candidates and c != "00000000":
+                candidates.append(c)
+        print(f"partner identity product=0x{raw:08x} -> adapter_id candidates={candidates}")
+    return candidates
+
+
+def uvdm_hdr(cmd: int) -> int:
+    # VDM_HDR(0x2717, USBPD_VDM_REQUEST=1, cmd)
+    return (XIAOMI_SVID << 16) | (1 << 8) | (cmd & 0xFF)
+
+
+def hex16_to_vdos(hex32: str) -> list[int]:
+    # StringToHex -> (u32*) LE -> bswap32 == big-endian 32-bit chunks of the 16-byte hex string
+    assert len(hex32) == 32
+    return [int(hex32[i:i + 8], 16) for i in range(0, 32, 8)]
+
+
+def send_uvdm(tcpm_dir: str, cmd: int, vdos: list[int] | None = None,
+              wait_rx: bool = True, timeout: float = 1.5, settle: float = 0.02) -> list[int]:
+    info_before = read_xiaomi_info(tcpm_dir)
+    seq_before = int(info_before.get("uvdm_rx_seq", "0"))
+    words = [uvdm_hdr(cmd)] + (vdos or [])
+    payload = " ".join(f"{w:08x}" for w in words)
+    write_text(os.path.join(tcpm_dir, "xiaomi_pd", "uvdm_tx"), payload)
+    print(f"TX cmd={cmd}: {payload}")
+
+    if not wait_rx:
+        if settle > 0:
+            time.sleep(settle)
+        return []
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        info = read_xiaomi_info(tcpm_dir)
+        seq = int(info.get("uvdm_rx_seq", "0"))
+        if seq != seq_before:
+            rx = parse_hex_list(info.get("uvdm_rx", ""))
+            print(f"RX cmd={cmd} (seq={seq}): {' '.join(f'{w:08x}' for w in rx)}")
+            if settle > 0:
+                time.sleep(settle)
+            return rx
+        time.sleep(0.015)
+
+    raise TimeoutError(f"Timed out waiting for UVDM RX for cmd={cmd}")
+
+
+def request_source_caps(tcpm_dir: str, wait_sec: float = 1.0) -> list[int]:
+    write_text(os.path.join(tcpm_dir, "xiaomi_pd", "get_source_cap"), "1")
+    time.sleep(wait_sec)
+    info = read_xiaomi_info(tcpm_dir)
+    caps = parse_hex_list(info.get("src_caps", ""))
+    print(f"Source Caps ({len(caps)}):")
+    for idx, pdo in enumerate(caps, 1):
+        print(f"  PDO{idx}: {decode_pdo(pdo)}")
+    return caps
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Xiaomi 0x2717 UVDM MiPPS auth for mainline TCPM")
+    ap.add_argument("--seed-index", type=int, choices=range(len(SEEDS)), default=None)
+    ap.add_argument("--sequence", choices=("76", "687", "67"), default="76",
+                    help="Finalization command order: 76 (MiPad6 Pro tested), 687 (with reverse auth), 67")
+    ap.add_argument("--no-role-swap", action="store_true")
+    ap.add_argument("--force", action="store_true", help="Run even if PPS APDO is already present")
+    args = ap.parse_args()
+
+    tcpm_dir = find_tcpm_psy()
+    port_dir = find_typec_port()
+    info = read_xiaomi_info(tcpm_dir)
+    print(f"tcpm={tcpm_dir} port={port_dir}")
+    print(f"initial: state={info.get('state')} pd_capable={info.get('pd_capable')} "
+          f"contract={info.get('explicit_contract')} rev={info.get('rev')} "
+          f"svids={info.get('svids')}")
+
+    if info.get("pd_capable") != "1" or info.get("explicit_contract") != "1":
+        print("Not in an active USB-PD explicit contract; aborting.")
+        return 2
+
+    caps = parse_hex_list(info.get("src_caps", ""))
+    print(f"Initial Source Caps ({len(caps)}):")
+    for idx, pdo in enumerate(caps, 1):
+        print(f"  PDO{idx}: {decode_pdo(pdo)}")
+    if has_pps_cap(caps) and not args.force:
+        print("PPS APDO already present in Source Caps!")
+        return 0
+
+    svids = parse_hex_list(info.get("svids", ""))
+    if XIAOMI_SVID not in svids:
+        print(f"Note: SVID 0x2717 not in discovered svids={[hex(s) for s in svids]} (attempting anyway).")
+
+    if port_dir and not args.no_role_swap:
+        ensure_host_role(port_dir)
+        time.sleep(0.25)
+
+    # Re-read partner identity after role swap (Discover Identity may run after becoming DFP!)
+    id_candidates = read_partner_product_candidates(port_dir) if port_dir else []
+    info = read_xiaomi_info(tcpm_dir)
+    print(f"post-role-swap: svids={info.get('svids')} data_role={info.get('data_role')}")
+
+    seed_index = args.seed_index if args.seed_index is not None else random.randrange(len(SEEDS))
+    print(f"Using seed_index={seed_index}")
+
+    # Step 1-3: charger version, voltage, temp
+    send_uvdm(tcpm_dir, 1, settle=0.05)
+    send_uvdm(tcpm_dir, 2, settle=0.05)
+    send_uvdm(tcpm_dir, 3, settle=0.05)
+
+    # Step 4: session seed
+    send_uvdm(tcpm_dir, 4, hex16_to_vdos(SEEDS[seed_index]), settle=0.35)
+
+    # Step 5: challenge & HMAC-SHA256 verification
+    challenge = secrets.token_hex(16)
+    print(f"challenge={challenge}")
+    rx5 = send_uvdm(tcpm_dir, 5, hex16_to_vdos(challenge), settle=0.35)
+    if len(rx5) < 5:
+        print(f"Unexpected cmd 5 RX length {len(rx5)}: {rx5}", file=sys.stderr)
+        return 1
+
+    charger_digest = "".join(f"{w:08x}" for w in rx5[1:5]).lower()
+    # Also check byte-swapped RX just in case
+    charger_digest_swapped = "".join(f"{int.from_bytes(w.to_bytes(4, 'little'), 'big'):08x}" for w in rx5[1:5]).lower()
+    print(f"charger_digest        = {charger_digest}")
+
+    matched_id = None
+    matched_full_digest = None
+    for cand in id_candidates:
+        full_dig = hmac.new(
+            bytes.fromhex(KEYS[seed_index]),
+            bytes.fromhex(challenge + cand),
+            hashlib.sha256,
+        ).hexdigest()
+        if charger_digest == full_dig[:32]:
+            matched_id = cand
+            matched_full_digest = full_dig
+            print(f"HMAC-SHA256 MATCHED! adapter_id={cand} (direct)")
+            break
+        if charger_digest_swapped == full_dig[:32]:
+            matched_id = cand
+            matched_full_digest = full_dig
+            print(f"HMAC-SHA256 MATCHED! adapter_id={cand} (swapped)")
+            break
+
+    if not matched_id:
+        print(f"WARNING: HMAC mismatch for candidates={id_candidates}. "
+              f"Proceeding with VERIFIED=1 only if you pass --force; checking raw digest.", file=sys.stderr)
+        for cand in id_candidates:
+            full_dig = hmac.new(bytes.fromhex(KEYS[seed_index]),
+                                bytes.fromhex(challenge + cand),
+                                hashlib.sha256).hexdigest()
+            print(f"  expected({cand}) = {full_dig[:32]}", file=sys.stderr)
+        if not args.force:
+            return 3
+        matched_full_digest = "0" * 64
+
+    # Finalize sequence
+    ver_vdo = [0x00000001]
+    if args.sequence == "76":
+        send_uvdm(tcpm_dir, 7, ver_vdo, wait_rx=False, settle=0.15)
+        send_uvdm(tcpm_dir, 6, ver_vdo, wait_rx=False, settle=0.20)
+    elif args.sequence == "67":
+        send_uvdm(tcpm_dir, 6, ver_vdo, wait_rx=False, settle=0.15)
+        send_uvdm(tcpm_dir, 7, ver_vdo, wait_rx=False, settle=0.20)
+    else:  # 687
+        send_uvdm(tcpm_dir, 6, ver_vdo, wait_rx=False, settle=0.15)
+        try:
+            send_uvdm(tcpm_dir, 8, hex16_to_vdos(matched_full_digest[32:]), wait_rx=True, timeout=1.0, settle=0.15)
+        except TimeoutError as e:
+            print(f"note: reverse auth cmd 8 timed out ({e}), continuing")
+        send_uvdm(tcpm_dir, 7, ver_vdo, wait_rx=False, settle=0.20)
+
+    # Trigger fresh Source Capabilities!
+    caps_after = request_source_caps(tcpm_dir, wait_sec=1.0)
+    if has_pps_cap(caps_after):
+        print("SUCCESS: Xiaomi PPS APDO UNLOCKED!")
+        return 0
+    print("Note: No PPS APDO yet after get_source_cap; waiting 1s and re-reading...")
+    time.sleep(1.0)
+    info = read_xiaomi_info(tcpm_dir)
+    caps_after = parse_hex_list(info.get("src_caps", ""))
+    for idx, pdo in enumerate(caps_after, 1):
+        print(f"  PDO{idx}: {decode_pdo(pdo)}")
+    return 0 if has_pps_cap(caps_after) else 4
+
+
+if __name__ == "__main__":
+    sys.exit(main())

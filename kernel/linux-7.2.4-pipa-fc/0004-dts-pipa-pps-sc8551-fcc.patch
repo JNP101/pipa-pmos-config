@@ -1,0 +1,61 @@
+--- a/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa-common.dtsi	2026-12-27 20:58:36.565781794 +0700
++++ b/arch/arm64/boot/dts/qcom/sm8250-xiaomi-pipa-common.dtsi	2026-12-26 21:53:12.632347555 +0700
+@@ -59,6 +59,7 @@
+ 		energy-full-design-microwatt-hours = <34300000>;
+ 		voltage-min-design-microvolt = <3400000>;
+ 		voltage-max-design-microvolt = <4370000>;
++		constant-charge-current-max-microamp = <3500000>;
+ 	};
+ 
+ 	bl_vddpos_5p5: bl-vddpos-regulator {
+@@ -771,16 +772,11 @@
+ 	typec-mux@42 {
+ 		compatible = "fcs,fsa4480";
+ 		reg = <0x42>;
++		status = "disabled";
+ 
+ 		vcc-supply = <&vreg_bob>;
+ 		mode-switch;
+ 		orientation-switch;
+-
+-		port {
+-			fsa4480_sbu_mux: endpoint {
+-				remote-endpoint = <&pm8150b_typec_sbu_out>;
+-			};
+-		};
+ 	};
+ };
+ 
+@@ -789,7 +785,7 @@
+ 	status = "okay";
+ 
+ 	bq25975: charger@66 {
+-		compatible = "ti,bq25975";
++		compatible = "southchip,sc8551";
+ 		reg = <0x66>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <68 IRQ_TYPE_EDGE_FALLING>;
+@@ -964,7 +960,8 @@
+ 				       PDO_FIXED_DUAL_ROLE |
+ 				       PDO_FIXED_USB_COMM |
+ 				       PDO_FIXED_DATA_SWAP)
+-				       PDO_VAR(5000, 9000, 5000)>;
++			     PDO_FIXED(9000, 3000, 0)
++			     PDO_PPS_APDO(3300, 11000, 5000)>;
+ 
+ 		altmodes {
+ 			displayport {
+@@ -990,13 +987,6 @@
+ 					remote-endpoint = <&usb_1_qmpphy_out>;
+ 				};
+ 			};
+-
+-			port@2 {
+-				reg = <2>;
+-				pm8150b_typec_sbu_out: endpoint {
+-					remote-endpoint = <&fsa4480_sbu_mux>;
+-				};
+-			};
+ 		};
+ 	};
+ };

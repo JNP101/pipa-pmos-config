@@ -1,0 +1,95 @@
+--- a/drivers/power/supply/qcom_pm8150b_charger.c	2026-12-27 20:58:36.570024842 +0700
++++ b/drivers/power/supply/qcom_pm8150b_charger.c	2026-12-26 21:52:12.306517067 +0700
+@@ -316,6 +316,7 @@
+ 	POWER_SUPPLY_PROP_MANUFACTURER,
+ 	POWER_SUPPLY_PROP_MODEL_NAME,
+ 	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_STATUS,
+@@ -478,6 +479,38 @@
+ 		val_raw);
+ }
+ 
++static int smb5_get_fcc_limit(struct smb5_chip *chip, int *val)
++{
++	unsigned int val_raw;
++	int rc;
++
++	rc = regmap_read(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
++			 &val_raw);
++	if (rc < 0)
++		return rc;
++
++	*val = (val_raw & FAST_CHARGE_CURRENT_SETTING_MASK) *
++	       CURRENT_SCALE_FACTOR;
++	return 0;
++}
++
++static int smb5_set_fcc_limit(struct smb5_chip *chip, int val)
++{
++	unsigned char val_raw;
++
++	if (val < 100000 || val > 4500000) {
++		dev_err(chip->dev,
++			"FCC limit %d uA outside safe range [100000, 4500000]\n",
++			val);
++		return -EINVAL;
++	}
++	val_raw = val / CURRENT_SCALE_FACTOR;
++
++	return regmap_update_bits(chip->regmap,
++				  chip->base + FAST_CHARGE_CURRENT_CFG,
++				  FAST_CHARGE_CURRENT_SETTING_MASK, val_raw);
++}
++
+ static int smb5_set_prop_charging_enabled(struct smb5_chip *chip, unsigned int val)
+ {
+ 	return regmap_update_bits(chip->regmap, chip->base + CHARGING_ENABLE_CMD,
+@@ -609,6 +642,8 @@
+ 		return 0;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return smb5_get_current_limit(chip, &val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		return smb5_get_fcc_limit(chip, &val->intval);
+ 	case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		return smb5_get_iio_chan(chip, chip->usb_in_i_chan,
+ 					 &val->intval);
+@@ -640,6 +675,8 @@
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		return smb5_set_current_limit(chip, val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		return smb5_set_fcc_limit(chip, val->intval);
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+ 		return smb5_set_prop_charging_enabled(chip, val->intval);
+ 	default:
+@@ -653,6 +690,7 @@
+ {
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
+ 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+ 		return 1;
+ 	default:
+@@ -931,6 +969,19 @@
+ 	if (rc < 0)
+ 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+ 
++	{
++		int fcc_ua = chip->batt_info->constant_charge_current_max_ua;
++
++		if (fcc_ua <= 0)
++			fcc_ua = 3000000;
++		if (fcc_ua > 4500000)
++			fcc_ua = 4500000;
++		rc = smb5_set_fcc_limit(chip, fcc_ua);
++		if (rc < 0)
++			return dev_err_probe(chip->dev, rc,
++					     "Couldn't set fcc max\n");
++	}
++
+ 	rc = smb5_init_irq(chip, &irq, "bat-ov", smb5_handle_batt_overvoltage);
+ 	if (rc < 0)
+ 		return rc;

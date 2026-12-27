@@ -1,0 +1,5 @@
+# Xiaomi Pad 6 (pipa) Max-Sustainable SC8551A 2:1 Fast Charge (~38W BUS / ~35W BAT, safe under 4.75A BUS_OCP)
+MAX_IBUS_MA=4150
+MAX_IBAT_MA=8000
+VBAT_CV_MV=4450
+STOP_PCT=80

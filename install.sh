@@ -9,15 +9,22 @@ echo "==> Installing system hardware & systemd configs (requires sudo)"
 sudo install -Dm644 "$REPO_DIR/etc/modprobe.d/blacklist-bq25980.conf" /etc/modprobe.d/blacklist-bq25980.conf
 sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/71-pipa-input-seat.rules" /etc/udev/rules.d/71-pipa-input-seat.rules
 sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/72-pipa-backlight.rules" /etc/udev/rules.d/72-pipa-backlight.rules
+sudo install -Dm644 "$REPO_DIR/etc/udev/rules.d/90-pipa-pd-current.rules" /etc/udev/rules.d/90-pipa-pd-current.rules
+sudo install -Dm644 "$REPO_DIR/etc/default/pipa-fastcharge" /etc/default/pipa-fastcharge
 sudo install -Dm755 "$REPO_DIR/usr/lib/systemd/system-sleep/99-velocity-wake" /usr/lib/systemd/system-sleep/99-velocity-wake
 sudo install -Dm644 "$REPO_DIR/etc/systemd/logind.conf.d/10-pipa-powerkey.conf" /etc/systemd/logind.conf.d/10-pipa-powerkey.conf
 sudo install -Dm644 "$REPO_DIR/etc/greetd/config.toml" /etc/greetd/config.toml
 
 sudo install -Dm755 "$REPO_DIR/usr/local/sbin/battery-charge-limit.sh" /usr/local/sbin/battery-charge-limit.sh
+sudo install -Dm755 "$REPO_DIR/usr/local/sbin/pipa-pd-sync.sh" /usr/local/sbin/pipa-pd-sync.sh
+sudo install -Dm755 "$REPO_DIR/usr/local/sbin/pipa-mipps-auth" /usr/local/sbin/pipa-mipps-auth
+sudo install -Dm755 "$REPO_DIR/usr/local/sbin/pipa-cp-ctrl" /usr/local/sbin/pipa-cp-ctrl
+sudo install -Dm755 "$REPO_DIR/usr/local/sbin/pipa-fastcharge-run.sh" /usr/local/sbin/pipa-fastcharge-run.sh
 sudo install -Dm755 "$REPO_DIR/usr/local/sbin/tune-pipa-perf.sh" /usr/local/sbin/tune-pipa-perf.sh
 sudo install -Dm755 "$REPO_DIR/usr/local/sbin/fix-sensor-recover.sh" /usr/local/sbin/fix-sensor-recover.sh
 
 sudo install -Dm644 "$REPO_DIR/etc/systemd/system/battery-charge-limit.service" /etc/systemd/system/battery-charge-limit.service
+sudo install -Dm644 "$REPO_DIR/etc/systemd/system/pipa-fastcharge.service" /etc/systemd/system/pipa-fastcharge.service
 sudo install -Dm644 "$REPO_DIR/etc/systemd/system/tune-pipa-perf.service" /etc/systemd/system/tune-pipa-perf.service
 sudo install -Dm644 "$REPO_DIR/etc/systemd/system/fix-sensor-boot.service" /etc/systemd/system/fix-sensor-boot.service
 sudo install -Dm644 "$REPO_DIR/etc/systemd/system/fix-sensor-resume.service" /etc/systemd/system/fix-sensor-resume.service
@@ -33,7 +40,7 @@ echo "==> Reloading udev & systemd units"
 sudo udevadm control --reload-rules
 sudo udevadm trigger --subsystem-match=input
 sudo systemctl daemon-reload
-sudo systemctl enable --now battery-charge-limit.service tune-pipa-perf.service
+sudo systemctl enable --now battery-charge-limit.service pipa-fastcharge.service tune-pipa-perf.service
 sudo systemctl enable fix-sensor-boot.service fix-sensor-resume.service
 
 if command -v flatpak >/dev/null 2>&1; then

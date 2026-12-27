@@ -1,0 +1,14 @@
+[Unit]
+Description=Xiaomi Pad 6 Fast Charge (MiPPS + SC8551A 2:1 Charge Pump)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/pipa-fastcharge-run.sh
+KillSignal=SIGTERM
+TimeoutStopSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Safety-first SC8551A 2:1 charge pump + USB-PD PPS closed-loop controller for Xiaomi Pad 6."""
+
+import argparse
+import fcntl
+import glob
+import os
+import signal
+import sys
+import time
+
+SC8551_DIR = "/sys/bus/i2c/devices/16-0066"
+PM8150B_DIR = "/sys/class/power_supply/pm8150b-charger"
+BATT_DIR = "/sys/class/power_supply/qcom-battery"
+LOCK_PATH = "/run/pipa-cp-ctrl.lock"
+CONFIG_PATH = "/etc/default/pipa-fastcharge"
+
+# Safety thresholds (Xiaomi Pad 6 cell is 4.45V HV-LiCoO2; MiCode FFC up to 4480mV)
+VBAT_START_MAX_MV = 4420
+VBAT_MIN_MV = 3300
+VBUS_REQ_MAX_MV = 11000    # Full PDO5 PPS ceiling (11.0V) to cover cable IR drop at 4.5A
+VBUS_ACT_MAX_MV = 10400    # Actual VBUS measured at tablet SC8551 ADC (BUS_OVP is 11500mV)
+TDIE_STOP_C = 85.0
+TDIE_THROTTLE_C = 76.0
+BAT_TEMP_STOP_C = 45.0
+BAT_TEMP_THROTTLE_C = 42.0
+MIN_OPERATING_MW = 15500   # > tcpm op-sink-microwatt (15000mW)
+MIN_TAPER_IBUS_MA = 900    # Hand off to PM8150B buck once pump tapers below ~900mA
+PPS_KEEPALIVE_SEC = 4.0    # Xiaomi PPS chargers expect periodic RDO Request (<10s)
+
+_stop_requested = False
+
+
+def _on_signal(signum, _frame):
+    global _stop_requested
+    _stop_requested = True
+    print(f"\nReceived signal {signum}, stopping safely...", flush=True)
+
+
+def load_defaults() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not os.path.exists(CONFIG_PATH):
+        return cfg
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, _, v = line.partition("=")
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return cfg
+
+
+def find_tcpm_psy() -> str:
+    paths = sorted(glob.glob("/sys/class/power_supply/tcpm-source-psy-*"))
+    if not paths:
+        raise FileNotFoundError("tcpm-source-psy-* not found")
+    return paths[0]
+
+
+def read_str(path: str) -> str:
+    with open(path, "r", encoding="ascii", errors="ignore") as f:
+        return f.read().strip()
+
+
+def read_int(path: str) -> int:
+    return int(read_str(path))
+
+
+def write_str(path: str, val: str) -> None:
+    with open(path, "w", encoding="ascii") as f:
+        f.write(val + "\n")
+
+
+def read_sc_telemetry() -> dict[str, int]:
+    out: dict[str, int] = {}
+    for line in read_str(os.path.join(SC8551_DIR, "telemetry")).splitlines():
+        k, _, v = line.partition("=")
+        v = v.strip()
+        out[k.strip()] = int(v, 16) if v.startswith("0x") else int(v)
+    return out
+
+
+def round_step(val: int, step: int) -> int:
+    return (val // step) * step
+
+
+def read_batt_state() -> tuple[int, int, int, float]:
+    cap = read_int(os.path.join(BATT_DIR, "capacity"))
+    vbat_mv = read_int(os.path.join(BATT_DIR, "voltage_now")) // 1000
+    ibat_ma = read_int(os.path.join(BATT_DIR, "current_now")) // 1000
+    temp_c = read_int(os.path.join(BATT_DIR, "temp")) / 10.0
+    return cap, vbat_mv, ibat_ma, temp_c
+
+
+def safe_shutdown(tcpm_dir: str, stop_pct: int) -> None:
+    print("Safe teardown: disabling SC8551 -> restoring PM8150B / fixed PD...", flush=True)
+    try:
+        write_str(os.path.join(SC8551_DIR, "enable"), "0")
+    except OSError as e:
+        print(f"  warn: sc8551 disable failed: {e}", file=sys.stderr)
+    time.sleep(0.15)
+    try:
+        if read_int(os.path.join(tcpm_dir, "online")) == 2:
+            write_str(os.path.join(tcpm_dir, "online"), "1")
+            time.sleep(0.25)
+    except OSError:
+        pass
+    try:
+        cap = read_int(os.path.join(BATT_DIR, "capacity"))
+        online = read_int(os.path.join(PM8150B_DIR, "online"))
+        if online == 0 or cap < stop_pct:
+            write_str(os.path.join(PM8150B_DIR, "charging_enabled"), "1")
+    except OSError as e:
+        print(f"  warn: pm8150b re-enable failed: {e}", file=sys.stderr)
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
+
+    defaults = load_defaults()
+    ap = argparse.ArgumentParser(description="SC8551A 2:1 charge pump closed-loop controller")
+    ap.add_argument("--max-ibus-ma", type=int,
+                    default=int(defaults.get("MAX_IBUS_MA", "3850")),
+                    help="Max PPS input current in mA (default 3850; max 4650 w/ 4.75A BUS_OCP)")
+    ap.add_argument("--max-ibat-ma", type=int,
+                    default=int(defaults.get("MAX_IBAT_MA", "7400")),
+                    help="Max battery charging current in mA (default 7400; max 9000)")
+    ap.add_argument("--vbat-cv-mv", type=int,
+                    default=int(defaults.get("VBAT_CV_MV", "4420")),
+                    help="CV taper voltage ceiling in mV (default 4420; max 4470)")
+    ap.add_argument("--stop-pct", type=int,
+                    default=int(defaults.get("STOP_PCT", "80")),
+                    help="Stop charge pump at this battery %% (default 80)")
+    ap.add_argument("--duration", type=int, default=0,
+                    help="Optional max run duration in seconds (0 = until taper/stop)")
+    args = ap.parse_args()
+
+    max_ibus_target = max(2000, min(4650, args.max_ibus_ma))
+    max_ibat_target = max(3000, min(9000, args.max_ibat_ma))
+    vbat_cv_mv = max(4250, min(4470, args.vbat_cv_mv))
+    vbat_hard_stop_mv = min(4500, vbat_cv_mv + 40)
+
+    lock_fd = open(LOCK_PATH, "w", encoding="ascii")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Another pipa-cp-ctrl instance is already running; exiting.", flush=True)
+        return 0
+
+    tcpm_dir = find_tcpm_psy()
+
+    if read_int(os.path.join(PM8150B_DIR, "online")) != 1:
+        print("USB charger is offline.")
+        return 0
+
+    cap, vbat_mv, ibat_ma, bat_temp_c = read_batt_state()
+    sc = read_sc_telemetry()
+    print(f"Pre-check: cap={cap}% vbat={vbat_mv}mV (sc={sc['vbat_mv']}mV) "
+          f"bat_temp={bat_temp_c:.1f}C tdie={sc['tdie_dc']/10:.1f}C "
+          f"limits=(ibus<={max_ibus_target}mA ibat<={max_ibat_target}mA cv={vbat_cv_mv}mV)",
+          flush=True)
+
+    if sc["mode_reg31"] & 1:
+        print("ABORT: SC8551 not in 2:1 mode!", file=sys.stderr)
+        return 2
+    if cap >= args.stop_pct or vbat_mv >= VBAT_START_MAX_MV or vbat_mv < VBAT_MIN_MV:
+        print(f"Not starting pump: cap={cap}% (stop={args.stop_pct}%), vbat={vbat_mv}mV")
+        return 0
+    if bat_temp_c >= BAT_TEMP_STOP_C - 2.0 or sc["tdie_dc"] / 10.0 >= TDIE_STOP_C - 10.0:
+        print(f"Not starting pump: too warm (bat={bat_temp_c:.1f}C, tdie={sc['tdie_dc']/10:.1f}C)")
+        return 0
+
+    # Clear any prior fault latch cleanly
+    write_str(os.path.join(SC8551_DIR, "enable"), "0")
+
+    try:
+        # 1. Activate PPS mode in TCPM
+        print("Activating USB-PD PPS (tcpm online=2)...", flush=True)
+        write_str(os.path.join(tcpm_dir, "online"), "2")
+        time.sleep(0.6)
+
+        usb_type = read_str(os.path.join(tcpm_dir, "usb_type"))
+        pps_min_mv = read_int(os.path.join(tcpm_dir, "voltage_min")) // 1000
+        pps_max_mv = read_int(os.path.join(tcpm_dir, "voltage_max")) // 1000
+        pps_max_ma = read_int(os.path.join(tcpm_dir, "current_max")) // 1000
+        print(f"PPS active: usb_type='{usb_type}' range={pps_min_mv}-{pps_max_mv}mV max_curr={pps_max_ma}mA",
+              flush=True)
+        if "[PD_PPS]" not in usb_type:
+            raise RuntimeError(f"PPS did not activate (usb_type={usb_type})")
+
+        max_ibus = min(max_ibus_target, pps_max_ma)
+
+        # 2. Pause PM8150B briefly so we read true resting VBAT before setting initial PPS voltage
+        write_str(os.path.join(PM8150B_DIR, "charging_enabled"), "0")
+        time.sleep(0.2)
+        sc = read_sc_telemetry()
+
+        req_mv = round_step(min(pps_max_mv, VBUS_REQ_MAX_MV, max(pps_min_mv, 2 * sc["vbat_mv"] + 420)), 20)
+        min_ma_for_mw = round_step((MIN_OPERATING_MW * 1000 // req_mv) + 50, 50)
+        req_ma = min(pps_max_ma, max(2000, min_ma_for_mw, min(max_ibus, 2400)))
+        print(f"Setting initial PPS: {req_mv}mV / {req_ma}mA (rest vbat={sc['vbat_mv']}mV)...", flush=True)
+        write_str(os.path.join(tcpm_dir, "current_now"), str(req_ma * 1000))
+        time.sleep(0.15)
+        write_str(os.path.join(tcpm_dir, "voltage_now"), str(req_mv * 1000))
+        last_rdo_t = time.monotonic()
+        time.sleep(0.4)
+
+        sc = read_sc_telemetry()
+        print(f"Pre-enable SC8551: vbus={sc['vbus_mv']}mV vbat={sc['vbat_mv']}mV "
+              f"ratio={sc['vbus_mv']/max(1, sc['vbat_mv']):.3f}", flush=True)
+
+        # 3. Kick WDT and enable SC8551 2:1 pump
+        write_str(os.path.join(SC8551_DIR, "wdt_kick"), "1")
+        write_str(os.path.join(SC8551_DIR, "enable"), "1")
+        print("SC8551 2:1 charge pump ENABLED!", flush=True)
+
+        t_start = time.monotonic()
+        low_ibus_ticks = 0
+        target_ibus = 2400
+
+        while not _stop_requested:
+            time.sleep(0.8)
+            now = time.monotonic()
+            elapsed = now - t_start
+            if args.duration > 0 and elapsed >= args.duration:
+                print("Reached requested test duration.", flush=True)
+                break
+
+            # Kick hardware 5s watchdog every iteration (<1s)
+            write_str(os.path.join(SC8551_DIR, "wdt_kick"), "1")
+
+            if read_int(os.path.join(PM8150B_DIR, "online")) != 1:
+                print("Charger unplugged!", flush=True)
+                break
+
+            cap, vbat_mv, ibat_fg_ma, bat_temp_c = read_batt_state()
+            sc = read_sc_telemetry()
+            tdie_c = sc["tdie_dc"] / 10.0
+            bat_w = (vbat_mv * ibat_fg_ma) / 1_000_000.0
+            bus_w = (sc["vbus_mv"] * sc["ibus_ma"]) / 1_000_000.0
+
+            print(
+                f"t={elapsed:5.1f}s cap={cap}% "
+                f"PPS={req_mv}mV/{req_ma}mA | "
+                f"BUS={sc['vbus_mv']}mV*{sc['ibus_ma']}mA ({bus_w:4.1f}W) | "
+                f"BAT={vbat_mv}mV*{ibat_fg_ma}mA ({bat_w:4.1f}W) | "
+                f"Tbat={bat_temp_c:.1f}C Tdie={tdie_c:.1f}C en={sc['enabled']} flt=0x{sc['reg10']:02x}",
+                flush=True,
+            )
+
+            # Hard safety checks
+            if sc["enabled"] != 1 or sc["fault_latched"] != 0 or (sc["reg10"] & 0xF1):
+                print(f"STOP: SC8551 disabled/faulted (en={sc['enabled']} latch={sc['fault_latched']} reg10=0x{sc['reg10']:02x})",
+                      flush=True)
+                break
+            if cap >= args.stop_pct:
+                print(f"STOP: Reached target capacity {cap}% >= {args.stop_pct}%", flush=True)
+                break
+            if vbat_mv >= vbat_hard_stop_mv or sc["vbat_mv"] >= vbat_hard_stop_mv:
+                print(f"STOP: Hard VBAT ceiling reached vbat={vbat_mv}mV / sc={sc['vbat_mv']}mV", flush=True)
+                break
+            if bat_temp_c >= BAT_TEMP_STOP_C or tdie_c >= TDIE_STOP_C:
+                print(f"STOP: Thermal limit reached (Tbat={bat_temp_c:.1f}C, Tdie={tdie_c:.1f}C)", flush=True)
+                break
+
+            # Ramp target_ibus smoothly + thermal derating
+            desired_ibus = max_ibus
+            if bat_temp_c >= BAT_TEMP_THROTTLE_C or tdie_c >= TDIE_THROTTLE_C:
+                desired_ibus = min(desired_ibus, 2600)
+
+            if target_ibus < desired_ibus:
+                target_ibus = min(desired_ibus, target_ibus + 350)
+            elif target_ibus > desired_ibus:
+                target_ibus = max(desired_ibus, target_ibus - 350)
+
+            # Update PPS current limit cleanly (keep ~250mA headroom above target_ibus)
+            new_req_ma = round_step(min(pps_max_ma, max(2000, target_ibus + 250)), 50)
+            if new_req_ma != req_ma and (new_req_ma * req_mv) >= MIN_OPERATING_MW * 1000:
+                try:
+                    write_str(os.path.join(tcpm_dir, "current_now"), str(new_req_ma * 1000))
+                    req_ma = new_req_ma
+                    last_rdo_t = now
+                except OSError as e:
+                    print(f"  warn: set current_now {new_req_ma}mA failed: {e}", flush=True)
+
+            # Closed-loop PPS voltage regulation (CC + CV taper at vbat_cv_mv)
+            eff_vbat = max(vbat_mv, sc["vbat_mv"])
+            step_mv = 0
+            if (eff_vbat > vbat_cv_mv or
+                    ibat_fg_ma > max_ibat_target + 150 or
+                    sc["ibus_ma"] > target_ibus + 150 or
+                    sc["vbus_mv"] > VBUS_ACT_MAX_MV):
+                step_mv = -40
+            elif (eff_vbat > vbat_cv_mv - 15 or
+                  ibat_fg_ma > max_ibat_target or
+                  sc["ibus_ma"] > target_ibus + 60):
+                step_mv = -20
+            elif (sc["ibus_ma"] < target_ibus - 500 and
+                  ibat_fg_ma < max_ibat_target - 500 and
+                  eff_vbat < vbat_cv_mv - 40 and
+                  sc["vbus_mv"] < VBUS_ACT_MAX_MV - 150):
+                step_mv = +60
+            elif (sc["ibus_ma"] < target_ibus - 220 and
+                  ibat_fg_ma < max_ibat_target - 220 and
+                  eff_vbat < vbat_cv_mv - 25 and
+                  sc["vbus_mv"] < VBUS_ACT_MAX_MV - 100):
+                step_mv = +40
+            elif (sc["ibus_ma"] < target_ibus - 80 and
+                  ibat_fg_ma < max_ibat_target - 100 and
+                  eff_vbat < vbat_cv_mv - 15 and
+                  sc["vbus_mv"] < VBUS_ACT_MAX_MV - 50):
+                step_mv = +20
+
+            # Anti-windup: stop raising PPS voltage if charger is already in CC foldback (req - actual >= 1.1V)
+            if step_mv > 0 and (req_mv - sc["vbus_mv"]) >= 1100:
+                step_mv = 0
+
+            new_mv = round_step(min(pps_max_mv, VBUS_REQ_MAX_MV, max(pps_min_mv, req_mv + step_mv)), 20)
+            need_keepalive = (now - last_rdo_t) >= PPS_KEEPALIVE_SEC
+            if (new_mv != req_mv or need_keepalive) and (req_ma * new_mv) >= MIN_OPERATING_MW * 1000:
+                try:
+                    write_str(os.path.join(tcpm_dir, "voltage_now"), str(new_mv * 1000))
+                    req_mv = new_mv
+                    last_rdo_t = now
+                except OSError as e:
+                    print(f"  warn: set voltage_now {new_mv}mV failed: {e}", flush=True)
+
+            # Taper / disconnect handoff to PM8150B after initial 8s settle
+            if elapsed > 8.0 and sc["ibus_ma"] < MIN_TAPER_IBUS_MA:
+                low_ibus_ticks += 1
+                if low_ibus_ticks >= 6:
+                    print(f"STOP: IBUS tapered below {MIN_TAPER_IBUS_MA}mA; handing off to PM8150B CV.", flush=True)
+                    break
+            else:
+                low_ibus_ticks = 0
+
+    finally:
+        safe_shutdown(tcpm_dir, args.stop_pct)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
+        except OSError:
+            pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

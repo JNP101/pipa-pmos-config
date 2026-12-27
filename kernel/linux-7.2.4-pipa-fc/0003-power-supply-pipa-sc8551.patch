@@ -1,0 +1,584 @@
+--- a/drivers/power/supply/Kconfig	2026-12-27 20:58:36.565915499 +0700
++++ b/drivers/power/supply/Kconfig	2026-12-26 21:52:12.291516861 +0700
+@@ -839,6 +839,14 @@
+ 	  Say Y to enable support for the TI BQ25980, BQ25975 and BQ25960
+ 	  series of fast battery chargers.
+ 
++config CHARGER_PIPA_SC8551
++	bool "Xiaomi Pad 6 SC8551A 2:1 charge pump driver"
++	depends on I2C
++	default y
++	help
++	  Say Y to enable the safety-first SC8551A 2:1 charge pump driver
++	  for Xiaomi Pad 6 (pipa).
++
+ config CHARGER_BQ256XX
+ 	tristate "TI BQ256XX battery charger driver"
+ 	depends on I2C
+--- a/drivers/power/supply/Makefile	2026-12-27 20:58:36.565979465 +0700
++++ b/drivers/power/supply/Makefile	2026-12-26 21:52:12.299516971 +0700
+@@ -105,6 +105,7 @@
+ obj-$(CONFIG_CHARGER_BQ257XX)	+= bq257xx_charger.o
+ obj-$(CONFIG_CHARGER_BQ25890)	+= bq25890_charger.o
+ obj-$(CONFIG_CHARGER_BQ25980)	+= bq25980_charger.o
++obj-$(CONFIG_CHARGER_PIPA_SC8551) += pipa_sc8551.o
+ obj-$(CONFIG_CHARGER_BQ256XX)	+= bq256xx_charger.o
+ obj-$(CONFIG_CHARGER_RK817)	+= rk817_charger.o
+ obj-$(CONFIG_CHARGER_S2M)	+= s2m-charger.o
+--- /dev/null
++++ b/drivers/power/supply/pipa_sc8551.c	2026-12-27 19:13:52.688241200 +0700
+@@ -0,0 +1,554 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Safety-first SC8551A 2:1 switched-capacitor charge pump driver for Xiaomi Pad 6 (pipa).
++ *
++ * Strictly enforces 2:1 divider mode (REG_31 bit 0 == 0), hardware 5s watchdog,
++ * OVP/OCP/TDIE protections, live VBUS/VBAT window validation before enabling,
++ * and automatic CHG_EN disable on probe, remove, shutdown, suspend, and fault IRQ.
++ */
++
++#include <linux/bits.h>
++#include <linux/i2c.h>
++#include <linux/interrupt.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/sysfs.h>
++
++#define SC8551_REG_BAT_OVP		0x00
++#define SC8551_REG_BAT_OCP		0x02
++#define SC8551_REG_AC_OVP		0x05
++#define SC8551_REG_BUS_OVP		0x06
++#define SC8551_REG_BUS_OCP		0x08
++#define SC8551_REG_FLT_FLAG_0A		0x0a
++#define SC8551_REG_CTRL_0B		0x0b
++#define SC8551_REG_CTRL_0C		0x0c
++#define SC8551_REG_INT_STAT_0D		0x0d
++#define SC8551_REG_INT_FLAG_0E		0x0e
++#define SC8551_REG_FLT_STAT_10		0x10
++#define SC8551_REG_FLT_FLAG_11		0x11
++#define SC8551_REG_DEVICE_ID		0x13
++#define SC8551_REG_ADC_CTRL_14		0x14
++#define SC8551_REG_ADC_DIS_15		0x15
++#define SC8551_REG_IBUS_ADC1		0x16
++#define SC8551_REG_VBUS_ADC1		0x18
++#define SC8551_REG_VAC_ADC1		0x1a
++#define SC8551_REG_VOUT_ADC1		0x1c
++#define SC8551_REG_VBAT_ADC1		0x1e
++#define SC8551_REG_IBAT_ADC1		0x20
++#define SC8551_REG_TDIE_ADC1		0x26
++#define SC8551_REG_MODE_31		0x31
++#define SC8551_REG_ADC_ACC_34		0x34
++
++#define SC8551_DEV_ID_SC8551		0x00
++#define SC8551_DEV_ID_SC8551A		0x51
++
++#define SC8551_CHG_EN_BIT		BIT(7)
++#define SC8551_TSBUS_DIS_BIT		BIT(2)
++#define SC8551_TSBAT_DIS_BIT		BIT(1)
++#define SC8551_TDIE_DIS_BIT		BIT(0)
++#define SC8551_MODE_BYPASS_BIT		BIT(0)
++#define SC8551_WD_DIS_BIT		BIT(2)
++
++/* FSW=500kHz (4<<4), WD_DIS=0 (enabled), WD=2 (5s timeout) */
++#define SC8551_CTRL_0B_SAFE		0x42
++/* CHG_EN=0, standalone (MS=00), TSBUS/TSBAT disabled, TDIE enabled */
++#define SC8551_CTRL_0C_OFF		(SC8551_TSBUS_DIS_BIT | SC8551_TSBAT_DIS_BIT)
++
++/* Hardware protection defaults for 1S 8840mAh HV-LiCoO2 cell (MiCode 4.45V FFC) */
++#define SC8551_BAT_OVP_SAFE		0x2d /* 4625 mV (SC8551 base 3500, LSB 25mV) */
++#define SC8551_BAT_OCP_SAFE		0x46 /* 9000 mA (base 2000, LSB 100mA, enabled) */
++#define SC8551_AC_OVP_SAFE		0x1a /* 13V, 400mV/5ms vdrop */
++#define SC8551_BUS_OVP_SAFE		0x6f /* 11500 mV (base 5950, LSB 50mV) */
++#define SC8551_BUS_OCP_SAFE		0x0f /* 4750 mA (max register OCP, base 1000, LSB 250mA) */
++
++/* Continuous ADC, averaged, 13-bit, IBUS enabled; VBUS/VAC/VOUT/VBAT/IBAT/TDIE enabled */
++#define SC8551_ADC_CTRL_14_ON		0xa8
++#define SC8551_ADC_DIS_15_SAFE		0x06
++
++/* Fault bits in REG_10 (BAT_OVP, BAT_OCP, BUS_OVP, BUS_OCP, TDIE_ALM) */
++#define SC8551_FLT_10_MASK		(BIT(7) | BIT(6) | BIT(5) | BIT(4) | BIT(0))
++#define SC8551_AC_OVP_STAT_BIT		BIT(7)
++
++/* Software guardrails when enabling CHG_EN */
++#define SC8551_VBAT_MIN_MV		3200
++#define SC8551_VBAT_MAX_MV		4430
++#define SC8551_VBUS_ABS_MAX_MV		10200
++#define SC8551_TDIE_MAX_DC		850 /* 85.0 C */
++
++struct pipa_sc8551 {
++	struct i2c_client *client;
++	struct mutex lock;
++	u8 dev_id;
++	bool enabled;
++	bool fault_latched;
++};
++
++static int sc8551_read(struct pipa_sc8551 *sc, u8 reg, u8 *val)
++{
++	int ret = i2c_smbus_read_byte_data(sc->client, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = (u8)ret;
++	return 0;
++}
++
++static int sc8551_write(struct pipa_sc8551 *sc, u8 reg, u8 val)
++{
++	return i2c_smbus_write_byte_data(sc->client, reg, val);
++}
++
++static int sc8551_read_adc_raw(struct pipa_sc8551 *sc, u8 reg_hi, int *raw)
++{
++	u8 hi, lo;
++	int ret;
++	int mag;
++
++	ret = sc8551_read(sc, reg_hi, &hi);
++	if (ret)
++		return ret;
++	ret = sc8551_read(sc, reg_hi + 1, &lo);
++	if (ret)
++		return ret;
++
++	mag = ((hi & 0x7f) << 8) | lo;
++	*raw = (hi & 0x80) ? -mag : mag;
++	return 0;
++}
++
++static int sc8551_force_disable_locked(struct pipa_sc8551 *sc)
++{
++	int ret;
++
++	ret = sc8551_write(sc, SC8551_REG_CTRL_0C, SC8551_CTRL_0C_OFF);
++	sc->enabled = false;
++	return ret;
++}
++
++static int sc8551_read_telemetry_locked(struct pipa_sc8551 *sc,
++					int *vbus_mv, int *vac_mv,
++					int *vout_mv, int *vbat_mv,
++					int *ibus_ma, int *ibat_ma,
++					int *tdie_dc)
++{
++	int raw, ret;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_IBUS_ADC1, &raw);
++	if (ret)
++		return ret;
++	*ibus_ma = (raw * 15625) / 10000;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_VBUS_ADC1, &raw);
++	if (ret)
++		return ret;
++	*vbus_mv = (raw * 375) / 100;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_VAC_ADC1, &raw);
++	if (ret)
++		return ret;
++	*vac_mv = raw * 5;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_VOUT_ADC1, &raw);
++	if (ret)
++		return ret;
++	*vout_mv = (raw * 125) / 100;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_VBAT_ADC1, &raw);
++	if (ret)
++		return ret;
++	*vbat_mv = (raw * 12575) / 10000;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_IBAT_ADC1, &raw);
++	if (ret)
++		return ret;
++	*ibat_ma = (raw * 3125) / 1000;
++
++	ret = sc8551_read_adc_raw(sc, SC8551_REG_TDIE_ADC1, &raw);
++	if (ret)
++		return ret;
++	*tdie_dc = raw * 5; /* 0.5 C/LSB -> tenths of C */
++
++	return 0;
++}
++
++static int sc8551_init_hw(struct pipa_sc8551 *sc)
++{
++	u8 mode = 0, dummy = 0;
++	int ret;
++
++	ret = sc8551_read(sc, SC8551_REG_DEVICE_ID, &sc->dev_id);
++	if (ret)
++		return ret;
++	if (sc->dev_id != SC8551_DEV_ID_SC8551A &&
++	    sc->dev_id != SC8551_DEV_ID_SC8551) {
++		dev_err(&sc->client->dev, "unexpected device id 0x%02x\n", sc->dev_id);
++		return -ENODEV;
++	}
++
++	ret = sc8551_read(sc, SC8551_REG_MODE_31, &mode);
++	if (ret)
++		return ret;
++	if (mode & SC8551_MODE_BYPASS_BIT) {
++		dev_err(&sc->client->dev, "refusing bypass (1:1) mode reg31=0x%02x\n", mode);
++		return -ENODEV;
++	}
++
++	/* Always start disabled */
++	ret = sc8551_force_disable_locked(sc);
++	if (ret)
++		return ret;
++
++	ret = sc8551_write(sc, SC8551_REG_BAT_OVP, SC8551_BAT_OVP_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_BAT_OCP, SC8551_BAT_OCP_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_AC_OVP, SC8551_AC_OVP_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_BUS_OVP, SC8551_BUS_OVP_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_BUS_OCP, SC8551_BUS_OCP_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_CTRL_0B, SC8551_CTRL_0B_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_ADC_CTRL_14, SC8551_ADC_CTRL_14_ON);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_ADC_DIS_15, SC8551_ADC_DIS_15_SAFE);
++	if (ret)
++		return ret;
++	ret = sc8551_write(sc, SC8551_REG_ADC_ACC_34, 0x01);
++	if (ret)
++		return ret;
++
++	/* Clear latched flags */
++	sc8551_read(sc, SC8551_REG_BUS_OCP, &dummy);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_0A, &dummy);
++	sc8551_read(sc, SC8551_REG_INT_FLAG_0E, &dummy);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_11, &dummy);
++
++	return 0;
++}
++
++static irqreturn_t sc8551_irq_handler(int irq, void *data)
++{
++	struct pipa_sc8551 *sc = data;
++	u8 reg05 = 0, reg0a = 0, reg0d = 0, reg0e = 0, reg10 = 0, reg11 = 0, reg0b = 0;
++
++	mutex_lock(&sc->lock);
++	sc8551_read(sc, SC8551_REG_AC_OVP, &reg05);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_0A, &reg0a);
++	sc8551_read(sc, SC8551_REG_CTRL_0B, &reg0b);
++	sc8551_read(sc, SC8551_REG_INT_STAT_0D, &reg0d);
++	sc8551_read(sc, SC8551_REG_INT_FLAG_0E, &reg0e);
++	sc8551_read(sc, SC8551_REG_FLT_STAT_10, &reg10);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_11, &reg11);
++
++	if ((reg10 & SC8551_FLT_10_MASK) || (reg11 & SC8551_FLT_10_MASK) ||
++	    (reg05 & SC8551_AC_OVP_STAT_BIT) || (reg0a & BIT(7))) {
++		sc8551_force_disable_locked(sc);
++		sc->fault_latched = true;
++		dev_warn(&sc->client->dev,
++			 "fault shutdown: 05=%02x 0a=%02x 0b=%02x 0d=%02x 0e=%02x 10=%02x 11=%02x\n",
++			 reg05, reg0a, reg0b, reg0d, reg0e, reg10, reg11);
++	}
++	mutex_unlock(&sc->lock);
++	return IRQ_HANDLED;
++}
++
++static ssize_t enable_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct pipa_sc8551 *sc = dev_get_drvdata(dev);
++	u8 reg0c = 0;
++	int ret;
++
++	mutex_lock(&sc->lock);
++	ret = sc8551_read(sc, SC8551_REG_CTRL_0C, &reg0c);
++	if (!ret)
++		sc->enabled = !!(reg0c & SC8551_CHG_EN_BIT);
++	mutex_unlock(&sc->lock);
++
++	if (ret)
++		return ret;
++	return sysfs_emit(buf, "%d\n", sc->enabled ? 1 : 0);
++}
++
++static ssize_t enable_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct pipa_sc8551 *sc = dev_get_drvdata(dev);
++	bool want;
++	int ret;
++
++	ret = kstrtobool(buf, &want);
++	if (ret)
++		return ret;
++
++	mutex_lock(&sc->lock);
++	if (!want) {
++		ret = sc8551_force_disable_locked(sc);
++		sc->fault_latched = false;
++		mutex_unlock(&sc->lock);
++		return ret ? ret : count;
++	}
++
++	if (sc->fault_latched) {
++		dev_warn(dev, "fault latched; write 0 first to clear\n");
++		mutex_unlock(&sc->lock);
++		return -EIO;
++	}
++
++	{
++		u8 mode = 0, reg0b = 0, reg10 = 0, reg05 = 0;
++		int vbus_mv, vac_mv, vout_mv, vbat_mv, ibus_ma, ibat_ma, tdie_dc;
++
++		ret = sc8551_read(sc, SC8551_REG_MODE_31, &mode);
++		if (ret || (mode & SC8551_MODE_BYPASS_BIT)) {
++			dev_err(dev, "refusing enable: not in 2:1 mode (reg31=0x%02x)\n", mode);
++			ret = ret ? ret : -EINVAL;
++			goto out_unlock;
++		}
++
++		ret = sc8551_read(sc, SC8551_REG_FLT_STAT_10, &reg10);
++		if (!ret)
++			ret = sc8551_read(sc, SC8551_REG_AC_OVP, &reg05);
++		if (ret || (reg10 & SC8551_FLT_10_MASK) || (reg05 & SC8551_AC_OVP_STAT_BIT)) {
++			dev_warn(dev, "refusing enable: active fault 05=%02x 10=%02x\n",
++				 reg05, reg10);
++			ret = ret ? ret : -EIO;
++			goto out_unlock;
++		}
++
++		ret = sc8551_read_telemetry_locked(sc, &vbus_mv, &vac_mv, &vout_mv,
++						   &vbat_mv, &ibus_ma, &ibat_ma, &tdie_dc);
++		if (ret)
++			goto out_unlock;
++
++		if (vbat_mv < SC8551_VBAT_MIN_MV || vbat_mv > SC8551_VBAT_MAX_MV) {
++			dev_warn(dev, "refusing enable: vbat=%dmV out of safe range\n", vbat_mv);
++			ret = -ERANGE;
++			goto out_unlock;
++		}
++		if (vbus_mv > SC8551_VBUS_ABS_MAX_MV ||
++		    vbus_mv < (2 * vbat_mv - 200) ||
++		    vbus_mv > (2 * vbat_mv + 1200)) {
++			dev_warn(dev, "refusing enable: vbus=%dmV mismatch for 2:1 vbat=%dmV\n",
++				 vbus_mv, vbat_mv);
++			ret = -ERANGE;
++			goto out_unlock;
++		}
++		if (tdie_dc > SC8551_TDIE_MAX_DC) {
++			dev_warn(dev, "refusing enable: tdie=%d dC too hot\n", tdie_dc);
++			ret = -ERANGE;
++			goto out_unlock;
++		}
++
++		/* Ensure 5s hardware watchdog is armed and freshly kicked */
++		ret = sc8551_write(sc, SC8551_REG_CTRL_0B, SC8551_CTRL_0B_SAFE);
++		if (ret)
++			goto out_unlock;
++		ret = sc8551_read(sc, SC8551_REG_CTRL_0B, &reg0b);
++		if (ret || (reg0b & SC8551_WD_DIS_BIT)) {
++			dev_err(dev, "refusing enable: watchdog disabled (reg0b=0x%02x)\n", reg0b);
++			ret = ret ? ret : -EIO;
++			goto out_unlock;
++		}
++
++		ret = sc8551_write(sc, SC8551_REG_CTRL_0C,
++				   SC8551_CTRL_0C_OFF | SC8551_CHG_EN_BIT);
++		if (ret)
++			goto out_unlock;
++
++		sc->enabled = true;
++		dev_info(dev, "2:1 pump enabled: vbus=%dmV vbat=%dmV tdie=%ddC\n",
++			 vbus_mv, vbat_mv, tdie_dc);
++	}
++
++out_unlock:
++	mutex_unlock(&sc->lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(enable);
++
++static ssize_t wdt_kick_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct pipa_sc8551 *sc = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&sc->lock);
++	ret = sc8551_write(sc, SC8551_REG_CTRL_0B, SC8551_CTRL_0B_SAFE);
++	mutex_unlock(&sc->lock);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(wdt_kick);
++
++static ssize_t telemetry_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct pipa_sc8551 *sc = dev_get_drvdata(dev);
++	u8 reg08 = 0, reg0a = 0, reg0b = 0, reg0c = 0, reg0d = 0, reg10 = 0, reg11 = 0, mode = 0;
++	int vbus_mv = 0, vac_mv = 0, vout_mv = 0, vbat_mv = 0;
++	int ibus_ma = 0, ibat_ma = 0, tdie_dc = 0;
++	int ret;
++
++	mutex_lock(&sc->lock);
++	ret = sc8551_read_telemetry_locked(sc, &vbus_mv, &vac_mv, &vout_mv,
++					   &vbat_mv, &ibus_ma, &ibat_ma, &tdie_dc);
++	sc8551_read(sc, SC8551_REG_MODE_31, &mode);
++	sc8551_read(sc, SC8551_REG_BUS_OCP, &reg08);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_0A, &reg0a);
++	sc8551_read(sc, SC8551_REG_CTRL_0B, &reg0b);
++	sc8551_read(sc, SC8551_REG_CTRL_0C, &reg0c);
++	sc8551_read(sc, SC8551_REG_INT_STAT_0D, &reg0d);
++	sc8551_read(sc, SC8551_REG_FLT_STAT_10, &reg10);
++	sc8551_read(sc, SC8551_REG_FLT_FLAG_11, &reg11);
++	sc->enabled = !!(reg0c & SC8551_CHG_EN_BIT);
++	mutex_unlock(&sc->lock);
++
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf,
++			  "enabled=%d\n"
++			  "fault_latched=%d\n"
++			  "dev_id=0x%02x\n"
++			  "mode_reg31=0x%02x\n"
++			  "vbus_mv=%d\n"
++			  "vac_mv=%d\n"
++			  "vout_mv=%d\n"
++			  "vbat_mv=%d\n"
++			  "ibus_ma=%d\n"
++			  "ibat_ma=%d\n"
++			  "tdie_dc=%d\n"
++			  "reg08=0x%02x\n"
++			  "reg0a=0x%02x\n"
++			  "reg0b=0x%02x\n"
++			  "reg0c=0x%02x\n"
++			  "reg0d=0x%02x\n"
++			  "reg10=0x%02x\n"
++			  "reg11=0x%02x\n",
++			  sc->enabled ? 1 : 0,
++			  sc->fault_latched ? 1 : 0,
++			  sc->dev_id,
++			  mode,
++			  vbus_mv,
++			  vac_mv,
++			  vout_mv,
++			  vbat_mv,
++			  ibus_ma,
++			  ibat_ma,
++			  tdie_dc,
++			  reg08,
++			  reg0a,
++			  reg0b,
++			  reg0c,
++			  reg0d,
++			  reg10,
++			  reg11);
++}
++static DEVICE_ATTR_RO(telemetry);
++
++static struct attribute *sc8551_attrs[] = {
++	&dev_attr_enable.attr,
++	&dev_attr_wdt_kick.attr,
++	&dev_attr_telemetry.attr,
++	NULL,
++};
++
++static const struct attribute_group sc8551_attr_group = {
++	.attrs = sc8551_attrs,
++};
++
++static int sc8551_probe(struct i2c_client *client)
++{
++	struct pipa_sc8551 *sc;
++	int ret;
++
++	sc = devm_kzalloc(&client->dev, sizeof(*sc), GFP_KERNEL);
++	if (!sc)
++		return -ENOMEM;
++
++	sc->client = client;
++	mutex_init(&sc->lock);
++	i2c_set_clientdata(client, sc);
++
++	ret = sc8551_init_hw(sc);
++	if (ret)
++		return dev_err_probe(&client->dev, ret, "SC8551 init failed\n");
++
++	if (client->irq > 0) {
++		ret = devm_request_threaded_irq(&client->dev, client->irq,
++						NULL, sc8551_irq_handler,
++						IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
++						"pipa-sc8551", sc);
++		if (ret)
++			dev_warn(&client->dev, "failed to request irq %d: %d\n",
++				 client->irq, ret);
++	}
++
++	ret = devm_device_add_group(&client->dev, &sc8551_attr_group);
++	if (ret)
++		return dev_err_probe(&client->dev, ret, "failed to add sysfs group\n");
++
++	dev_info(&client->dev, "SC8551(A) id=0x%02x ready in 2:1 mode (disabled, 5s WDT)\n",
++		 sc->dev_id);
++	return 0;
++}
++
++static void sc8551_remove(struct i2c_client *client)
++{
++	struct pipa_sc8551 *sc = i2c_get_clientdata(client);
++
++	mutex_lock(&sc->lock);
++	sc8551_force_disable_locked(sc);
++	mutex_unlock(&sc->lock);
++}
++
++static void sc8551_shutdown(struct i2c_client *client)
++{
++	struct pipa_sc8551 *sc = i2c_get_clientdata(client);
++
++	mutex_lock(&sc->lock);
++	sc8551_force_disable_locked(sc);
++	mutex_unlock(&sc->lock);
++}
++
++static int sc8551_suspend(struct device *dev)
++{
++	struct pipa_sc8551 *sc = dev_get_drvdata(dev);
++
++	mutex_lock(&sc->lock);
++	sc8551_force_disable_locked(sc);
++	mutex_unlock(&sc->lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sc8551_pm_ops, sc8551_suspend, NULL);
++
++static const struct of_device_id sc8551_of_match[] = {
++	{ .compatible = "southchip,sc8551" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, sc8551_of_match);
++
++static struct i2c_driver sc8551_driver = {
++	.driver = {
++		.name = "pipa-sc8551",
++		.of_match_table = sc8551_of_match,
++		.pm = pm_sleep_ptr(&sc8551_pm_ops),
++	},
++	.probe = sc8551_probe,
++	.remove = sc8551_remove,
++	.shutdown = sc8551_shutdown,
++};
++module_i2c_driver(sc8551_driver);
++
++MODULE_DESCRIPTION("Xiaomi Pad 6 SC8551A 2:1 charge pump driver");
++MODULE_LICENSE("GPL");

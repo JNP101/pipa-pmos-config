@@ -1,0 +1,215 @@
+--- a/drivers/usb/typec/tcpm/tcpm.c	2026-09-07 22:37:28.000000000 +0700
++++ b/drivers/usb/typec/tcpm/tcpm.c	2026-12-26 21:52:12.333517439 +0700
+@@ -575,6 +575,12 @@
+ 	struct power_supply *psy;
+ 	struct power_supply_desc psy_desc;
+ 	enum power_supply_usb_type usb_type;
++	bool xiaomi_pd_sysfs;
++
++	/* Raw Xiaomi vendor unstructured VDM RX buffer (SVID 0x2717) */
++	u32 uvdm_rx[PD_MAX_PAYLOAD];
++	u8 uvdm_rx_cnt;
++	u32 uvdm_rx_seq;
+ 
+ 	u32 bist_request;
+ 
+@@ -2560,6 +2566,19 @@
+ 	for (i = 0; i < cnt; i++)
+ 		p[i] = le32_to_cpu(payload[i]);
+ 
++	if (cnt > 0 && !PD_VDO_SVDM(p[0]) && PD_VDO_VID(p[0]) == 0x2717) {
++		int n = min(cnt, PD_MAX_PAYLOAD);
++
++		memset(port->uvdm_rx, 0, sizeof(port->uvdm_rx));
++		memcpy(port->uvdm_rx, p, n * sizeof(u32));
++		port->uvdm_rx_cnt = n;
++		port->uvdm_rx_seq++;
++		tcpm_log(port, "Xiaomi UVDM RX cnt=%d hdr=%#x seq=%u",
++			 n, p[0], port->uvdm_rx_seq);
++		mutex_unlock(&port->lock);
++		return;
++	}
++
+ 	adev = typec_match_altmode(port->port_altmode, ALTMODE_DISCOVERY_MAX,
+ 				   PD_VDO_VID(p[0]), PD_VDO_OPOS(p[0]));
+ 
+@@ -8465,6 +8484,139 @@
+ 	return PTR_ERR_OR_ZERO(port->psy);
+ }
+ 
++static ssize_t xiaomi_pd_info_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct tcpm_port *port = power_supply_get_drvdata(psy);
++	int len = 0, i;
++
++	mutex_lock(&port->lock);
++	len += sysfs_emit_at(buf, len,
++			     "state=%d\npd_capable=%d\nexplicit_contract=%d\n"
++			     "pwr_role=%d\ndata_role=%d\nrev=%u\nnsvids=%d\nsvids=",
++			     port->state, port->pd_capable ? 1 : 0,
++			     port->explicit_contract ? 1 : 0,
++			     port->pwr_role, port->data_role,
++			     port->negotiated_rev, port->mode_data.nsvids);
++	for (i = 0; i < port->mode_data.nsvids && i < SVID_DISCOVERY_MAX; i++)
++		len += sysfs_emit_at(buf, len, "%s0x%04x", i ? " " : "",
++				     port->mode_data.svids[i]);
++	len += sysfs_emit_at(buf, len, "\nnr_source_caps=%u\nsrc_caps=",
++			     port->nr_source_caps);
++	for (i = 0; i < port->nr_source_caps && i < PDO_MAX_OBJECTS; i++)
++		len += sysfs_emit_at(buf, len, "%s0x%08x", i ? " " : "",
++				     port->source_caps[i]);
++	len += sysfs_emit_at(buf, len,
++			     "\nuvdm_rx_seq=%u\nuvdm_rx_cnt=%u\nuvdm_rx=",
++			     port->uvdm_rx_seq, port->uvdm_rx_cnt);
++	for (i = 0; i < port->uvdm_rx_cnt && i < PD_MAX_PAYLOAD; i++)
++		len += sysfs_emit_at(buf, len, "%s0x%08x", i ? " " : "",
++				     port->uvdm_rx[i]);
++	len += sysfs_emit_at(buf, len, "\n");
++	mutex_unlock(&port->lock);
++
++	return len;
++}
++static DEVICE_ATTR(info, 0444, xiaomi_pd_info_show, NULL);
++
++static ssize_t xiaomi_pd_uvdm_tx_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct tcpm_port *port = power_supply_get_drvdata(psy);
++	struct pd_message msg = {};
++	u32 vdos[PD_MAX_PAYLOAD];
++	char *tmp, *p, *tok;
++	int cnt = 0, i, ret;
++
++	tmp = kstrndup(buf, count, GFP_KERNEL);
++	if (!tmp)
++		return -ENOMEM;
++
++	p = strim(tmp);
++	while ((tok = strsep(&p, " \t\n,")) != NULL) {
++		if (!*tok)
++			continue;
++		if (cnt >= PD_MAX_PAYLOAD) {
++			kfree(tmp);
++			return -EINVAL;
++		}
++		ret = kstrtou32(tok, 16, &vdos[cnt]);
++		if (ret) {
++			kfree(tmp);
++			return ret;
++		}
++		cnt++;
++	}
++	kfree(tmp);
++
++	if (cnt == 0)
++		return -EINVAL;
++
++	mutex_lock(&port->lock);
++	if (!port->pd_capable || !port->explicit_contract) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (port->state != SNK_READY && port->state != SRC_READY) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++
++	msg.header = PD_HEADER_LE(PD_DATA_VENDOR_DEF,
++				  port->pwr_role,
++				  port->data_role,
++				  port->negotiated_rev,
++				  port->message_id,
++				  cnt);
++	for (i = 0; i < cnt; i++)
++		msg.payload[i] = cpu_to_le32(vdos[i]);
++
++	ret = tcpm_pd_transmit(port, TCPC_TX_SOP, &msg);
++out_unlock:
++	mutex_unlock(&port->lock);
++	return ret < 0 ? ret : count;
++}
++static DEVICE_ATTR(uvdm_tx, 0200, NULL, xiaomi_pd_uvdm_tx_store);
++
++static ssize_t xiaomi_pd_get_source_cap_store(struct device *dev,
++					      struct device_attribute *attr,
++					      const char *buf, size_t count)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct tcpm_port *port = power_supply_get_drvdata(psy);
++	int ret;
++
++	mutex_lock(&port->lock);
++	if (!port->pd_capable || !port->explicit_contract) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++	if (port->state != SNK_READY) {
++		ret = -EBUSY;
++		goto out_unlock;
++	}
++	ret = tcpm_pd_send_control(port, PD_CTRL_GET_SOURCE_CAP, TCPC_TX_SOP);
++out_unlock:
++	mutex_unlock(&port->lock);
++	return ret < 0 ? ret : count;
++}
++static DEVICE_ATTR(get_source_cap, 0200, NULL, xiaomi_pd_get_source_cap_store);
++
++static struct attribute *xiaomi_pd_attrs[] = {
++	&dev_attr_info.attr,
++	&dev_attr_uvdm_tx.attr,
++	&dev_attr_get_source_cap.attr,
++	NULL,
++};
++
++static const struct attribute_group xiaomi_pd_attr_group = {
++	.name = "xiaomi_pd",
++	.attrs = xiaomi_pd_attrs,
++};
++
+ static enum hrtimer_restart state_machine_timer_handler(struct hrtimer *timer)
+ {
+ 	struct tcpm_port *port = container_of(timer, struct tcpm_port, state_machine_timer);
+@@ -8588,9 +8740,14 @@
+ 		goto out_role_sw_put;
+ 	power_supply_changed(port->psy);
+ 
++	if (sysfs_create_group(&port->psy->dev.kobj, &xiaomi_pd_attr_group) == 0)
++		port->xiaomi_pd_sysfs = true;
++	else
++		dev_warn(port->dev, "failed to create xiaomi_pd sysfs group\n");
++
+ 	err = tcpm_port_register_pd(port);
+ 	if (err)
+-		goto out_role_sw_put;
++		goto out_remove_xiaomi_sysfs;
+ 
+ 	if (port->pds)
+ 		port->typec_caps.pd = port->pds[0];
+@@ -8617,6 +8774,11 @@
+ 
+ out_unregister_pd:
+ 	tcpm_port_unregister_pd(port);
++out_remove_xiaomi_sysfs:
++	if (port->xiaomi_pd_sysfs) {
++		sysfs_remove_group(&port->psy->dev.kobj, &xiaomi_pd_attr_group);
++		port->xiaomi_pd_sysfs = false;
++	}
+ out_role_sw_put:
+ 	usb_role_switch_put(port->role_sw);
+ out_destroy_wq:
+@@ -8642,6 +8804,11 @@
+ 
+ 	tcpm_port_unregister_pd(port);
+ 
++	if (port->xiaomi_pd_sysfs) {
++		sysfs_remove_group(&port->psy->dev.kobj, &xiaomi_pd_attr_group);
++		port->xiaomi_pd_sysfs = false;
++	}
++
+ 	for (i = 0; i < ARRAY_SIZE(port->port_altmode); i++)
+ 		typec_unregister_altmode(port->port_altmode[i]);
+ 	typec_unregister_port(port->typec_port);
